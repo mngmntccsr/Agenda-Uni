@@ -3,7 +3,7 @@ on:
   push:
     branches: [main]
   schedule:
-    # ogni 30 minuti, dalle 06:07 alle 22:37 ora italiana (cron e' in UTC; fino al 15/12 l'Italia e' a UTC+1).
+    # ogni 30 minuti, dalle 06:07 alle 22:37 ora italiana in inverno (cron e' in UTC, UTC+1).
     # Minuti 7 e 37 (non 0 e 30) perche' GitHub ritarda le esecuzioni all'inizio dell'ora.
     - cron: '7,37 5-21 * * *'
   workflow_dispatch:
@@ -15,49 +15,53 @@ concurrency:
   group: pages
   cancel-in-progress: true
 jobs:
-  check:
-    runs-on: ubuntu-latest
-    outputs:
-      go: ${{ steps.d.outputs.go }}
-    steps:
-      - id: d
-        # Gli aggiornamenti automatici (schedule) si fermano dal 15/12/2026 (ora italiana).
-        # Push e avvio manuale restano sempre possibili.
-        run: |
-          STOP=2026-12-15
-          TODAY=$(TZ=Europe/Rome date +%F)
-          if [ "${{ github.event_name }}" = "schedule" ] && [[ ! "$TODAY" < "$STOP" ]]; then
-            echo "go=false" >> "$GITHUB_OUTPUT"
-            echo "Oltre il $STOP: nessun aggiornamento automatico."
-          else
-            echo "go=true" >> "$GITHUB_OUTPUT"
-          fi
   build:
-    needs: check
-    if: needs.check.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      deploy: ${{ steps.due.outputs.deploy }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - run: npm install
+      - id: due
+        # Le pause degli orari sono in lib/config.ts (campo pause). Se TUTTI gli orari sono in pausa,
+        # le esecuzioni automatiche non scaricano e non pubblicano nulla: il sito resta com'e'.
+        # Push e avvio manuale pubblicano sempre (riusando i dati precedenti degli orari in pausa).
+        run: |
+          FETCH=$(npx tsx scripts/due.ts)
+          echo "Orari da scaricare oggi: ${FETCH:-nessuno}"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ -z "$FETCH" ]; then
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          fi
+      - id: pages
+        if: steps.due.outputs.deploy == 'true'
+        uses: actions/configure-pages@v5
+      - name: Scarica i dati pubblicati l'ultima volta (servono per gli orari in pausa)
+        if: steps.due.outputs.deploy == 'true'
+        run: curl -fsSL "${{ steps.pages.outputs.base_url }}/data.json" -o previous-data.json || echo "Nessun dato precedente"
+      # Cache del browser legata alla versione esatta di Playwright installata.
       - uses: actions/cache@v4
-        id: pw
+        if: steps.due.outputs.deploy == 'true'
         with:
           path: ~/.cache/ms-playwright
-          key: pw-${{ runner.os }}-${{ hashFiles('package.json') }}
-      - if: steps.pw.outputs.cache-hit != 'true'
+          key: pw-${{ runner.os }}-${{ hashFiles('node_modules/playwright/package.json') }}
+      # Sempre eseguito: scarica il browser solo se manca (con la cache e' immediato) e installa le librerie di sistema.
+      - if: steps.due.outputs.deploy == 'true'
         run: npx playwright install --with-deps chromium
-      - if: steps.pw.outputs.cache-hit == 'true'
-        run: npx playwright install-deps chromium
-      - run: npm run data
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.due.outputs.deploy == 'true'
+        run: npm run data
+      - if: steps.due.outputs.deploy == 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: public
   deploy:
     needs: build
+    if: needs.build.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
