@@ -2,7 +2,7 @@ import { mkdirSync,writeFileSync,readFileSync } from 'node:fs';
 import { fetchLessons } from '../lib/sapienza';
 import { searchTrains,BUS_FROM_TIBURTINA,BUS_TO_TIBURTINA,TE_BUS_TO_UNI,TE_BUS_FROM_UNI,LAN_TE_WEEK,LAN_TE_SUN,TE_LAN_WEEK } from '../lib/transport';
 import { selectInbound,selectOutbound,toMinutes } from '../lib/schedule';
-import { B_CONNECT_MINUTES,CONFIG,FIXED_OUTBOUND_A,TIMETABLES,VIEW_C,Timetable } from '../lib/config';
+import { B_CONNECT_MINUTES,CONFIG,FIXED_OUTBOUND_A,TIMETABLES,VIEW_C,Timetable,isPaused,todayRome } from '../lib/config';
 import { DayPlan,Extra,Lesson,TimetableData,Train } from '../lib/types';
 
 const extras:Extra[]=JSON.parse(readFileSync('data/extra.json','utf8'));
@@ -17,6 +17,11 @@ const hideOverlapped=(ls:Lesson[]):Lesson[]=>{
   const ex=ls.filter(l=>l.extra);
   return ls.filter(l=>l.extra||!ex.some(e=>e.date===l.date&&e.start<l.end&&l.start<e.end));
 };
+
+const atPomos=(l:Lesson)=>/pomos/i.test(l.room||'');
+const visible=(tt:Timetable,l:Lesson)=>{const c=tt.courses.find(c=>c.id===l.courseId);return !(c?.hideFrom&&l.date>=c.hideFrom)};
+const fmtDate=(d:string)=>new Date(d+'T12:00:00Z').toLocaleDateString('it-IT',{day:'numeric',month:'long',timeZone:'UTC'});
+function loadPrev():Record<string,Lesson[]>{try{return JSON.parse(readFileSync('previous-data.json','utf8')).sources||{}}catch{return {}}}
 
 type Group={src:string;lessons:Lesson[];transport:boolean;margin:number};
 const grp=(t:Timetable,lessons:Lesson[]):Group=>({src:t.id,lessons,transport:!!t.transport,margin:t.transferMinutes??CONFIG.transferMinutes});
@@ -75,20 +80,31 @@ function plan(all:Lesson[],groups:Group[]):Day[]{
         continue;
       }
       const r=routes(dow,isLast);
-      outbound.push(...(fixedOutbound(g.src,dow)??selectOutbound(r.go,gl[0],g.margin)).slice(0,1).map(t=>({...t,src:g.src})));
-      inbound.push(...selectInbound(r.back,last,g.margin).slice(0,1).map(t=>({...t,src:g.src})));
+      // Aula "Pomos" = altra sede: niente treno automatico dove il primo (andata) o l'ultimo evento (ritorno) e' li'.
+      if(!atPomos(gl[0]))outbound.push(...(fixedOutbound(g.src,dow)??selectOutbound(r.go,gl[0],g.margin)).slice(0,1).map(t=>({...t,src:g.src})));
+      if(!atPomos(last))inbound.push(...selectInbound(r.back,last,g.margin).slice(0,1).map(t=>({...t,src:g.src})));
     }
     return {date,lessons,outbound,inbound,mid};
   });
 }
 async function main(){
-  const base:Record<string,Lesson[]>={};const out:TimetableData[]=[];
+  const today=todayRome(),prev=loadPrev();
+  const base:Record<string,Lesson[]>={},sources:Record<string,Lesson[]>={};const out:TimetableData[]=[];const paused:string[]=[];
   for(const tt of TIMETABLES){
     try{
-      const ls=(await fetchLessons(tt)).map(l=>({...l,src:tt.id}));
-      const mine=hideOverlapped([...ls,...extraFor(tt.id)]);
+      let raw:Lesson[],warning:string|undefined;
+      if(isPaused(tt,today)&&prev[tt.id]){
+        raw=prev[tt.id];paused.push(tt.label);
+        warning=`Aggiornamento dell'orario in pausa fino al ${fmtDate(tt.pause!.resume)}: dati dell'ultimo aggiornamento.`;
+        console.log(`Orario ${tt.id} in pausa: riuso i dati precedenti (${raw.length} lezioni).`);
+      }else{
+        if(isPaused(tt,today))console.warn(`Orario ${tt.id} in pausa ma senza dati precedenti: lo scarico comunque.`);
+        raw=(await fetchLessons(tt)).map(l=>({...l,src:tt.id}));
+      }
+      sources[tt.id]=raw;
+      const mine=hideOverlapped([...raw.filter(l=>visible(tt,l)),...extraFor(tt.id)]);
       base[tt.id]=mine;
-      out.push({id:tt.id,label:tt.label,days:plan(mine,[grp(tt,mine)])});
+      out.push({id:tt.id,label:tt.label,days:plan(mine,[grp(tt,mine)]),warning});
     }catch(e){
       console.error(`Orario ${tt.id} non disponibile:`,e);
       out.push({id:tt.id,label:tt.label,days:[],error:`Orario ${tt.id} non disponibile: ${e instanceof Error?e.message:String(e)}`});
@@ -96,9 +112,10 @@ async function main(){
   }
   if(!Object.keys(base).length){console.error('Nessun orario scaricato: non pubblico dati vuoti.');process.exit(1)}
   const missing=TIMETABLES.filter(t=>!base[t.id]).map(t=>t.id);
-  out.push({id:VIEW_C.id,label:VIEW_C.label,days:plan([...new Map([...Object.values(base).flat(),...extraFor(VIEW_C.id)].map(l=>[l.id,l])).values()],TIMETABLES.filter(t=>base[t.id]).map(t=>grp(t,base[t.id]))),warning:missing.length?`Nel confronto mancano gli orari: ${missing.join(', ')}`:undefined});
+  const notes=[missing.length?`Nel confronto mancano gli orari: ${missing.join(', ')}`:'',paused.length?`Orari non aggiornati (in pausa): ${paused.join(', ')}`:''].filter(Boolean);
+  out.push({id:VIEW_C.id,label:VIEW_C.label,days:plan([...new Map([...Object.values(base).flat(),...extraFor(VIEW_C.id)].map(l=>[l.id,l])).values()],TIMETABLES.filter(t=>base[t.id]).map(t=>grp(t,base[t.id]))),warning:notes.length?notes.join(' · '):undefined});
   mkdirSync('public',{recursive:true});
-  writeFileSync('public/data.json',JSON.stringify({generatedAt:new Date().toISOString(),timetables:out}));
+  writeFileSync('public/data.json',JSON.stringify({generatedAt:new Date().toISOString(),timetables:out,sources}));
   console.log('Salvati',out.map(t=>`${t.id}:${t.days.length}gg`).join(' '));
 }
 main().catch(e=>{console.error(e);process.exit(1)});
